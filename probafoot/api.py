@@ -90,6 +90,16 @@ def capture_status():
     return _call(service.capture_status)
 
 
+@app.get("/v1/forecasts/upcoming")
+def forecasts_upcoming(league: str | None = None, limit: int = Query(60, ge=1, le=200)):
+    return _call(service.forecasts_upcoming, league, limit)
+
+
+@app.get("/v1/tracking")
+def tracking(league: str | None = None):
+    return _call(service.tracking, league)
+
+
 # Front sans build, servi à la racine (monté en dernier pour ne pas masquer /v1).
 STATIC = Path(__file__).resolve().parent.parent / "static"
 if STATIC.exists():

@@ -25,15 +25,27 @@ def norm_team(name):
     return ALIASES.get(name, name)
 
 
+def http_get(url, retries=4, timeout=40):
+    """Téléchargement avec relances : le serveur source coupe parfois la connexion sans réponse."""
+    import time
+    last = None
+    for i in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (probafoot/0.1)", "Accept": "text/csv,*/*"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as exc:
+            last = exc
+            time.sleep(1.5 * (i + 1))
+    raise last
+
+
 def download(season, league, force=False):
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     path = RAW_DIR / f"{season}_{league}.csv"
     if path.exists() and path.stat().st_size > 0 and not force:
         return path
-    req = urllib.request.Request(URL.format(season=season, league=league), headers={"User-Agent": "probafoot/0.1"})
-    with urllib.request.urlopen(req, timeout=40) as r:
-        data = r.read()
-    path.write_bytes(data)  # brut conservé tel quel
+    path.write_bytes(http_get(URL.format(season=season, league=league)))  # brut conservé tel quel
     return path
 
 
@@ -100,17 +112,34 @@ def ingest_file(conn, path, league, season):
     return n_new
 
 
-def ingest(conn, leagues, seasons, fetch=True):
+def current_season(today=None):
+    """Code Football-Data de la saison en cours (juillet -> juin) : novembre 2026 -> '2627'."""
+    today = today or datetime.now()
+    y = today.year if today.month >= 7 else today.year - 1
+    return f"{y % 100:02d}{(y + 1) % 100:02d}"
+
+
+def season_codes(first="1516", today=None):
+    """Toutes les saisons de `first` à la saison courante incluse."""
+    cur = current_season(today)
+    out, y = [], int(first[:2])
+    while y <= int(cur[:2]):
+        out.append(f"{y:02d}{(y + 1) % 100:02d}")
+        y += 1
+    return out
+
+
+def ingest(conn, leagues, seasons, fetch=True, refresh=()):
+    """Importe les CSV. Les saisons de `refresh` sont retéléchargées (résultats récents), les autres restent en cache."""
     total = 0
     for lg in leagues:
         for s in seasons:
             path = RAW_DIR / f"{s}_{lg}.csv"
-            if not path.exists() and fetch:
+            if fetch and (s in refresh or not path.exists()):
                 try:
-                    path = download(s, lg)
-                except Exception as exc:  # source indisponible : on continue, reprise possible
+                    path = download(s, lg, force=s in refresh)
+                except Exception as exc:  # source indisponible : on garde le cache existant
                     print(f"  ! {s} {lg}: téléchargement impossible ({exc})")
-                    continue
             if not path.exists():
                 continue
             n = ingest_file(conn, path, lg, s)

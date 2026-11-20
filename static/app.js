@@ -9,7 +9,7 @@ const sgn = (x, d = 1) => (x >= 0 ? "+" : "−") + fr(Math.abs(x) * 100, d) + " 
 const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const MODEL = { market: "Marché (clôture)", market_pre: "Marché avant match", dc: "Dixon-Coles", elo: "Elo", dc_ctx: "DC + repos", anchor: "Modèle ancré" };
 const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
-const TITLES = { matchs: "Matchs", avenir: "À venir", performance: "Performance", estimer: "Estimer" };
+const TITLES = { matchs: "Matchs", avenir: "À venir", suivi: "Suivi", performance: "Performance", estimer: "Estimer" };
 const CHEV = `<svg class="chev" width="9" height="15" viewBox="0 0 9 15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5l6 6-6 6"/></svg>`;
 
 /* ---------- Données ---------- */
@@ -311,15 +311,15 @@ async function viewPerformance(app, tok) {
   $("#seg-league").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; state.league = b.dataset.v; pick("#seg-league", b); setTimeout(() => showView("performance", true), 260); });
 }
 
-/* ---------- Vue : à venir (cotes captées) ---------- */
+/* ---------- Sous-onglet : cotes captées en continu ---------- */
 const FRDATE = (iso) => { const d = new Date(iso + "Z"); return `${d.toLocaleDateString("fr-FR", { weekday: "short", day: "numeric", month: "short" })} · ${d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}`; };
-async function viewUpcoming(app, tok) {
+async function viewCaptured(app, tok) {
   app.innerHTML = `${largeTitle("À venir", "Chargement…")}<div class="stack">${skel(3, 150)}</div>`;
   const [up, st] = await Promise.all([api("/v1/odds/upcoming?limit=40"), api("/v1/capture/status")]);
   if (tok.stale) return;
   const last = st.leagues.map((l) => l.captured_at).sort().pop();
   const rem = st.leagues.map((l) => l.remaining).filter((x) => x != null).pop();
-  const head = `${largeTitle("À venir", up.items.length ? `${up.items.length} matchs avec des cotes captées. Le « juste prix » est la moyenne des bookmakers, marge retirée.` : "Aucune cote captée pour l'instant.")}`;
+  const head = `${largeTitle("À venir", up.items.length ? `${up.items.length} matchs avec des cotes captées. Le « juste prix » est la moyenne des bookmakers, marge retirée.` : "Aucune cote captée pour l'instant.")}${upSeg()}`;
   if (!up.items.length) {
     app.innerHTML = `${head}${NOTICE}<section class="glass pad rise"><h3 style="font-size:19px">Démarrer la capture</h3>
       <p style="color:var(--ink-2);max-width:62ch">La capture enregistre les cotes de plusieurs bookmakers à intervalles réguliers. Cet historique ne se rattrape pas : plus tôt elle démarre, plus vos futurs backtests seront fiables.</p>
@@ -340,6 +340,77 @@ async function viewUpcoming(app, tok) {
         <p class="muted" style="margin:12px 0 0">${m.model ? `Modèle : ${m.model.map((v) => pct(v, 0)).join(" · ")} (domicile · nul · extérieur). ` : `<b>Pas d'estimation du modèle</b> : noms d'équipes à rapprocher. `}${mv ? `Mouvement depuis l'ouverture : ${mv}.` : "Première capture : pas encore de mouvement."}</p></section>`;
     }).join("")}</div>
     <p class="muted" style="margin:18px 4px 0">EV : valeur espérée du modèle contre la meilleure cote disponible. Le modèle perd actuellement face au marché : une EV affichée est un désaccord à examiner, pas un conseil de pari.</p>`;
+  activate(app);
+}
+
+/* ---------- Vue : à venir (prévisions figées) ---------- */
+function upSeg() {
+  return `<div class="filters rise" style="--i:1">${seg("seg-up", [{ v: "forecasts", label: "Prévisions" }, { v: "captured", label: "Cotes captées" }], state.upTab || "forecasts")}</div>`;
+}
+function wireUpSeg() {
+  const el = $("#seg-up");
+  if (el) el.addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; state.upTab = b.dataset.v; pick("#seg-up", b); setTimeout(() => showView("avenir", true), 220); });
+}
+const pt = (x) => `${x >= 0 ? "+" : "−"}${fr(Math.abs(x) * 100, 1)} pt`;
+async function viewUpcoming(app, tok) {
+  if (state.upTab === "captured") return viewCaptured(app, tok);
+  app.innerHTML = `${largeTitle("À venir", "Chargement…")}<div class="stack">${skel(3, 170)}</div>`;
+  const up = await api(`/v1/forecasts/upcoming?limit=80`);
+  if (tok.stale) return;
+  const items = up.items;
+  const head = largeTitle("À venir", items.length ? `${items.length} matchs à venir. Chaque prévision est datée et figée avant le coup d'envoi, puis comparée au résultat dans l'onglet Suivi.` : "Aucune prévision pour l'instant.");
+  if (!items.length) {
+    app.innerHTML = `${head}${upSeg()}${NOTICE}<section class="glass pad rise"><h3 style="font-size:19px">Lancer les prévisions</h3><p style="color:var(--ink-2);max-width:62ch">Importez les matchs à venir puis calculez les prévisions : <code>python -m probafoot forecast</code>. Le service Docker <code>worker</code> le fait automatiquement.</p></section>`;
+    activate(app); return;
+  }
+  const byDay = {};
+  items.forEach((m) => (byDay[m.kickoff.slice(0, 10)] ||= []).push(m));
+  app.innerHTML = `${head}${upSeg()}${NOTICE}${Object.entries(byDay).map(([day, ms], di) => `
+    <h2 class="eyebrow rise" style="margin:22px 4px 10px;--i:${Math.min(di, 6)}">${esc(new Date(day).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }))}</h2>
+    <div class="stack">${ms.map((m, i) => {
+      const names = [m.home, "Nul", m.away];
+      const sub = m.market ? m.model.map((_, k) => `Marché ${pct(m.market[k], 0)} · écart ${pt(m.edge[k])}`) : null;
+      const sig = m.signal ? `<span class="chip good">Signal : ${esc(names[m.signal.sel])} à ${fr(m.signal.odds, 2)} · EV ${sgn(m.signal.ev, 0)}</span>` : `<span class="chip">Pas de signal</span>`;
+      const warn = m.flags.length ? `<span class="chip warn">Équipe sans historique récent : prévision peu fiable</span>` : "";
+      return `<section class="glass pad rise" style="--i:${Math.min(i, 6)}">
+        <div class="row" style="justify-content:space-between"><span class="eyebrow">${esc(m.league)} · ${esc(m.kickoff.slice(11, 16))} (heure locale)</span><span class="muted">${m.n_forecasts} prévision${m.n_forecasts > 1 ? "s" : ""} figée${m.n_forecasts > 1 ? "s" : ""}</span></div>
+        <h3 style="font-size:21px;margin:6px 0 12px">${esc(m.home)} <span class="muted">contre</span> ${esc(m.away)}</h3>
+        ${triple(m.model, names, sub)}
+        <div class="row" style="margin-top:12px">${sig}${warn}${m.odds_b365 ? `<span class="muted">Cotes Bet365 : ${m.odds_b365.map((v) => fr(v, 2)).join(" · ")}</span>` : ""}</div></section>`;
+    }).join("")}</div>`).join("")}
+    <p class="muted" style="margin:18px 4px 0">Gros chiffres : probabilités du modèle. L'écart est la différence avec le prix du marché sans marge. Le modèle perd encore face au marché lors des backtests : un écart est un désaccord à surveiller, pas un conseil de pari.</p>`;
+  activate(app);
+}
+
+/* ---------- Vue : suivi en conditions réelles ---------- */
+async function viewTracking(app, tok) {
+  app.innerHTML = `${largeTitle("Suivi", "Chargement…")}<div class="stack">${skel(3, 120)}</div>`;
+  const t = await api(`/v1/tracking`);
+  if (tok.stale) return;
+  const g = t.gate, m = t.models, pr = t.paired.dc_vs_market_pre, pc = t.paired.dc_vs_market_close;
+  const bar = (v, max) => `<div class="track" style="margin-top:8px"><i data-w="${Math.min(100, (v / max) * 100)}" style="width:0;background:var(--accent)"></i></div>`;
+  const early = t.n_settled < 100;
+  app.innerHTML = `${largeTitle("Suivi", "Les prévisions sont figées avant chaque match, puis jugées sur le résultat réel. C'est le test que le backtest ne peut pas remplacer.")}${NOTICE}
+    <div class="grid">
+      <section class="glass pad kpi rise" style="--i:1"><div class="eyebrow">Matchs jugés</div><b>${cnt(t.n_settled)}</b><span class="muted">${t.n_pending} en attente de résultat</span></section>
+      <section class="glass pad kpi rise" style="--i:2"><div class="eyebrow">Jours de suivi</div><b>${cnt(g.days)}<span class="muted" style="font-size:.45em"> / ${g.days_needed}</span></b>${bar(g.days, g.days_needed)}</section>
+      <section class="glass pad kpi rise" style="--i:3"><div class="eyebrow">Échantillon</div><b>${cnt(g.matches)}<span class="muted" style="font-size:.45em"> / ${g.matches_needed}</span></b>${bar(g.matches, g.matches_needed)}</section>
+    </div>
+    <section class="glass pad rise" style="margin-top:16px;--i:4"><div class="eyebrow">Porte « argent réel »</div>
+      <h2 style="font-size:clamp(22px,3.6vw,32px);margin:6px 0 8px;font-weight:800">${g.reached ? "Seuils de suivi atteints : vérifier les résultats ci-dessous." : "Pas encore : ni les 3 mois, ni un échantillon suffisant."}</h2>
+      <p style="margin:0;color:var(--ink-2);max-width:68ch">Règle du projet : on ne mise de l'argent réel qu'après au moins ${g.days_needed} jours de suivi, ${g.matches_needed} matchs jugés, et un CLV moyen positif et stable. ${t.first_forecast ? `Premier suivi : ${esc(t.first_forecast.slice(0, 10))}.` : "Le suivi n'a pas encore commencé."}</p></section>
+    ${t.n_settled ? `<div class="cols-2" style="margin-top:16px">
+      <section class="glass pad rise" style="--i:5"><h3 style="font-size:19px;margin-bottom:6px">Qualité des probabilités</h3>
+        <div class="scroll"><table class="t"><thead><tr><th>Modèle</th><th class="n">n</th><th class="n">Log-loss</th><th class="n">RPS</th></tr></thead><tbody>
+        ${Object.entries(m).map(([k, v]) => `<tr><td><b>${esc({ dc: "Modèle (Dixon-Coles)", elo: "Elo", market_pre: "Marché avant match", market_close: "Marché à la clôture" }[k] || k)}</b></td><td class="n">${v.n}</td><td class="n">${fr(v.log_loss, 4)}</td><td class="n">${fr(v.rps, 4)}</td></tr>`).join("")}</tbody></table></div>
+        <p class="muted" style="margin:10px 0 0">Plus bas = mieux. Le marché à la clôture dépend des cotes enregistrées après le match.</p></section>
+      <section class="glass pad rise" style="--i:6"><h3 style="font-size:19px;margin-bottom:6px">Face au marché</h3>
+        ${[["Marché avant match", pr], ["Marché à la clôture", pc]].map(([n, v]) => v ? `<p style="margin:0 0 10px"><b>${n}</b> : ${v.mean >= 0 ? "+" : "−"}${fr(Math.abs(v.mean), 4)} [${fr(v.lo, 4)} ; ${fr(v.hi, 4)}] → <span class="${v.verdict === "meilleur" ? "verdict-bon" : ""}"><b>${v.verdict}</b></span> <span class="muted">(${v.n} matchs)</span></p>` : "").join("") || `<p class="muted">Pas encore assez de matchs jugés (20 minimum) pour comparer.</p>`}
+        ${t.bets ? `<p style="margin:12px 0 0"><b>Signaux simulés</b> : ${t.bets.n} paris, ROI ${sgn(t.bets.roi, 1)} [${sgn(t.bets.roi_lo, 0)} ; ${sgn(t.bets.roi_hi, 0)}]${t.bets.clv != null ? `, CLV moyen ${sgn(t.bets.clv, 2)}` : ""}.</p>` : ""}
+        ${early ? `<p class="muted" style="margin:12px 0 0"><b>Trop tôt pour conclure.</b> Sous quelques centaines de matchs, ces écarts peuvent être dus au hasard.</p>` : ""}</section></div>
+      <section class="glass pad rise" style="margin-top:16px;--i:7"><h3 style="font-size:19px;margin-bottom:8px">Derniers matchs jugés</h3><div class="scroll"><table class="t"><thead><tr><th>Date</th><th>Match</th><th class="n">Score</th><th class="n">Modèle 1 · X · 2</th><th class="n">Marché 1 · X · 2</th></tr></thead><tbody>
+        ${t.recent.map((r) => `<tr><td>${esc(r.kickoff.slice(0, 10))}</td><td>${esc(r.home)} – ${esc(r.away)}${r.signal ? ` <span class="chip good">signal</span>` : ""}</td><td class="n">${r.hg}–${r.ag}</td><td class="n">${r.model.map((v) => Math.round(v * 100)).join(" · ")}</td><td class="n">${r.market.map((v) => Math.round(v * 100)).join(" · ")}</td></tr>`).join("")}</tbody></table></div></section>`
+    : `<section class="glass pad rise" style="margin-top:16px;--i:5"><p style="margin:0;color:var(--ink-2)">Aucun match jugé pour l'instant. Les premiers résultats apparaîtront après les prochains matchs prévus (voir l'onglet À venir). Mettez à jour les données avec <code>python -m probafoot ingest</code>.</p></section>`}`;
   activate(app);
 }
 
@@ -394,7 +465,8 @@ async function showView(view, keepScroll = false) {
   hideTip(); app.dataset.view = view;
   try {
     if (view === "performance") await viewPerformance(app, tok);
-    else if (view === "avenir") await viewUpcoming(app, tok);
+    else if (view === "avenir") { await viewUpcoming(app, tok); wireUpSeg(); }
+    else if (view === "suivi") await viewTracking(app, tok);
     else if (view === "estimer") await viewPredict(app, tok);
     else await viewMatches(app, tok);
   } catch (e) { if (!tok.stale) app.innerHTML = `<div style="padding-top:20px">${failure(e)}</div>`; }
@@ -403,7 +475,7 @@ async function showView(view, keepScroll = false) {
 async function render() {
   const h = location.hash || "#/";
   const m = h.match(/^#\/match\/(\d+)/);
-  const view = h.startsWith("#/performance") ? "performance" : h.startsWith("#/estimer") ? "estimer" : h.startsWith("#/avenir") ? "avenir" : "matchs";
+  const view = h.startsWith("#/performance") ? "performance" : h.startsWith("#/estimer") ? "estimer" : h.startsWith("#/avenir") ? "avenir" : h.startsWith("#/suivi") ? "suivi" : "matchs";
   setNav(view);
   if (!m) closeSheet();
   if (app.dataset.view !== view) await showView(view, !!m);

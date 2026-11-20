@@ -3,11 +3,11 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import backtest, capture, db, ingest
+from . import backtest, capture, db, forecast, ingest
 from .dixoncoles import DixonColes, markets
 from .market import devig_power
 
-DEFAULT_SEASONS = ["1516", "1617", "1718", "1819", "1920", "2021", "2122", "2223", "2324", "2425", "2526"]
+DEFAULT_SEASONS = ingest.season_codes()   # de 2015/16 à la saison en cours
 
 
 def main(argv=None):
@@ -19,6 +19,7 @@ def main(argv=None):
     a.add_argument("--leagues", nargs="+", default=["E0"])
     a.add_argument("--seasons", nargs="+", default=DEFAULT_SEASONS)
     a.add_argument("--offline", action="store_true", help="n'utiliser que les fichiers déjà dans data/raw")
+    a.add_argument("--no-refresh", action="store_true", help="ne pas retélécharger la saison en cours")
 
     b = sub.add_parser("backtest", help="backtest glissant vs cotes de clôture")
     b.add_argument("--league", default="E0")
@@ -38,6 +39,11 @@ def main(argv=None):
     k.add_argument("--min-credits", type=int, default=20, help="suspend la capture sous ce quota restant")
     k.add_argument("--from-file", help="rejoue une réponse API enregistrée (JSON), sans clé ni réseau")
     sub.add_parser("capture-status", help="état de la capture et du quota")
+    f = sub.add_parser("forecast", help="importe les matchs à venir (fixtures.csv) et fige les prévisions")
+    f.add_argument("--leagues", nargs="+", default=["E0", "F1"])
+    f.add_argument("--from-file", help="utilise un fichier fixtures local au lieu de le télécharger")
+    t = sub.add_parser("tracking", help="bilan du suivi des prévisions réglées")
+    t.add_argument("--league", default=None)
 
     args = ap.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
@@ -46,7 +52,8 @@ def main(argv=None):
     conn = db.connect(args.db)
 
     if args.cmd == "ingest":
-        n = ingest.ingest(conn, args.leagues, args.seasons, fetch=not args.offline)
+        refresh = () if (args.offline or args.no_refresh) else (ingest.current_season(),)
+        n = ingest.ingest(conn, args.leagues, args.seasons, fetch=not args.offline, refresh=refresh)
         print(f"Terminé : {n} nouveaux matchs.")
     elif args.cmd == "backtest":
         r = backtest.run(conn, args.league, args.test, refit_days=args.refit_days, xi=args.xi, edge=args.edge)
@@ -69,6 +76,12 @@ def main(argv=None):
         for r in res:
             print(("OK  " if r["ok"] else "ÉCHEC ") + str({k: v for k, v in r.items() if k != "ok"}))
         return 0 if all(r["ok"] for r in res) else 1
+    elif args.cmd == "forecast":
+        print(forecast.run(conn, args.leagues, fixtures_path=args.from_file, download=not args.from_file))
+    elif args.cmd == "tracking":
+        from . import service
+        import json as _json
+        print(_json.dumps(service.tracking(conn, args.league), ensure_ascii=False, indent=2))
     elif args.cmd == "capture-status":
         from . import service
         print(service.capture_status(conn))

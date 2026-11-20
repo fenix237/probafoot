@@ -34,7 +34,8 @@ services:
       PROBAFOOT_DB: /app/data/probafoot.sqlite
       LEAGUES: ${LEAGUES:-E0 F1}
       TEST_SEASONS: ${TEST_SEASONS:-2324 2425 2526}
-      REFRESH_HOURS: ${REFRESH_HOURS:-24}
+      FORECAST_HOURS: ${FORECAST_HOURS:-6}
+      BACKTEST_EVERY: ${BACKTEST_EVERY:-4}
     healthcheck:
       disable: true
     depends_on: [api]

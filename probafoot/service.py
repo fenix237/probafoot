@@ -1,6 +1,6 @@
 """Couche de service : toute la logique des réponses de l'API (sans dépendance web, donc testable seule)."""
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import market, metrics
 from .dixoncoles import DixonColes, markets
@@ -274,3 +274,124 @@ def capture_status(conn):
     tot = conn.execute("SELECT (SELECT COUNT(*) FROM fixtures), (SELECT COUNT(*) FROM odds_ticks), "
                        "(SELECT COUNT(*) FROM fixtures WHERE home_db IS NULL OR away_db IS NULL)").fetchone()
     return {"leagues": last, "fixtures": tot[0], "ticks": tot[1], "unresolved_fixtures": tot[2]}
+
+
+# ---------------------------------------------------------------- matchs futurs : prévisions figées et suivi
+GATE_DAYS, GATE_MATCHES = 90, 300   # porte du cahier des charges : 3 mois de suivi et un échantillon suffisant
+
+
+def _fc_latest(conn, uid, before=None):
+    out = {}
+    q = "SELECT * FROM forecasts WHERE upcoming_id = ?" + (" AND as_of < ?" if before else "") + " ORDER BY as_of, id"
+    for r in conn.execute(q, (uid, before) if before else (uid,)):
+        out[r["model"]] = r        # la dernière ligne de chaque modèle l'emporte
+    return out
+
+
+def _probs(r):
+    return [r["p_h"], r["p_d"], r["p_a"]]
+
+
+def forecasts_upcoming(conn, league=None, limit=60, now=None):
+    from .forecast import GUARD, iso, now_utc
+    now = now or now_utc()
+    q = "SELECT * FROM upcoming WHERE kickoff > ?" + (" AND league = ?" if league else "") + " ORDER BY kickoff LIMIT ?"
+    args = [iso(now + GUARD)[:16]] + ([league] if league else []) + [limit]
+    items = []
+    for u in conn.execute(q, args).fetchall():
+        fc = _fc_latest(conn, u["id"])
+        if "dc" not in fc:
+            continue
+        dc = fc["dc"]
+        odds = {}
+        for r in conn.execute("SELECT bookmaker, odd_h, odd_d, odd_a, captured_at FROM upcoming_odds WHERE upcoming_id = ? ORDER BY captured_at", (u["id"],)):
+            odds[r["bookmaker"]] = {"odds": [r["odd_h"], r["odd_d"], r["odd_a"]], "at": r["captured_at"]}
+        mkt = [dc["mkt_h"], dc["mkt_d"], dc["mkt_a"]] if dc["mkt_h"] is not None else None
+        taken = odds.get("B365", {}).get("odds")
+        items.append({
+            "id": u["id"], "league": u["league"], "kickoff": u["kickoff"], "home": u["home"], "away": u["away"],
+            "model": _probs(dc), "elo": _probs(fc["elo"]) if "elo" in fc else None, "market": mkt,
+            "edge": [dc[k] - m for k, m in zip(("p_h", "p_d", "p_a"), mkt)] if mkt else None,
+            "ev": [market.ev(_probs(dc)[i], taken[i]) for i in range(3)] if taken else None,
+            "odds_b365": taken,
+            "signal": {"sel": dc["sig_sel"], "odds": dc["sig_odds"], "ev": dc["sig_ev"]} if dc["sig_sel"] is not None else None,
+            "flags": dc["flags"].split(",") if dc["flags"] else [], "as_of": dc["as_of"],
+            "n_forecasts": conn.execute("SELECT COUNT(*) FROM forecasts WHERE upcoming_id = ? AND model = 'dc'", (u["id"],)).fetchone()[0],
+        })
+    return {"items": items, "as_of": iso(now)}
+
+
+def _find_result(conn, u):
+    ko = datetime.fromisoformat(u["kickoff"])
+    lo, hi = (ko - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M"), (ko + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M")
+    return conn.execute("SELECT * FROM matches WHERE league=? AND home=? AND away=? AND kickoff BETWEEN ? AND ? ORDER BY kickoff LIMIT 1",
+                        (u["league"], u["home"], u["away"], lo, hi)).fetchone()
+
+
+def tracking(conn, league=None, now=None):
+    """Bilan du suivi en conditions réelles : prévisions figées avant le match, comparées au résultat et au marché."""
+    from .forecast import iso, now_utc
+    now = now or now_utc()
+    q = "SELECT * FROM upcoming" + (" WHERE league = ?" if league else "") + " ORDER BY kickoff"
+    ups = conn.execute(q, (league,) if league else ()).fetchall()
+    first = conn.execute("SELECT MIN(as_of) FROM forecasts WHERE model = 'dc'").fetchone()[0]
+    per = {"dc": [], "elo": [], "market_pre": [], "market_close": []}
+    outs, recent, bets = [], [], []
+    pending = 0
+    for u in ups:
+        fc = _fc_latest(conn, u["id"])
+        if "dc" not in fc:
+            continue
+        m = _find_result(conn, u)
+        if m is None:
+            pending += 1
+            continue
+        o = _outcome(m["hg"], m["ag"])
+        fc = _fc_latest(conn, u["id"], before=m["kickoff"])        # dernière prévision datée d'avant le match
+        if "dc" not in fc or "market_pre" not in fc:
+            continue
+        close = None
+        d = _odds_for(conn, m["id"]).get("close", {})
+        for b in ("PS", "AVG", "B365"):
+            if b in d:
+                close = market.devig_power(d[b])
+                break
+        outs.append(o)
+        for k in ("dc", "elo", "market_pre"):
+            per[k].append(_probs(fc[k]) if k in fc else None)
+        per["market_close"].append(close)
+        dc = fc["dc"]
+        if dc["sig_sel"] is not None:
+            win = dc["sig_sel"] == o
+            bets.append({"odds": dc["sig_odds"], "win": win, "clv": market.clv(dc["sig_odds"], close[dc["sig_sel"]]) if close else None})
+        recent.append({"kickoff": u["kickoff"], "home": u["home"], "away": u["away"], "hg": m["hg"], "ag": m["ag"], "result": "HDA"[o],
+                       "model": _probs(dc), "market": _probs(fc["market_pre"]), "signal": dc["sig_sel"] is not None})
+    n = len(outs)
+    res = {"n_settled": n, "n_pending": pending, "first_forecast": first, "models": {}, "paired": {}, "bets": None,
+           "recent": sorted(recent, key=lambda r: r["kickoff"], reverse=True)[:20], "league": league}
+    days = (now - datetime.fromisoformat(first)).days if first else 0
+    res["gate"] = {"days": days, "days_needed": GATE_DAYS, "matches": n, "matches_needed": GATE_MATCHES,
+                   "reached": days >= GATE_DAYS and n >= GATE_MATCHES}
+
+    def pairs(a, b):
+        idx = [i for i in range(n) if per[a][i] is not None and per[b][i] is not None]
+        return idx
+    for k in ("dc", "elo", "market_pre", "market_close"):
+        idx = [i for i in range(n) if per[k][i] is not None]
+        if idx:
+            sc = metrics.score([per[k][i] for i in idx], [outs[i] for i in idx])
+            res["models"][k] = sc
+    for a, b in (("dc", "market_pre"), ("dc", "market_close")):
+        idx = pairs(a, b)
+        if len(idx) >= 20:
+            diffs = [metrics.log_loss(per[a][i], outs[i]) - metrics.log_loss(per[b][i], outs[i]) for i in idx]
+            lo, hi = metrics.bootstrap_ci(diffs)
+            res["paired"][f"{a}_vs_{b}"] = {"n": len(idx), "mean": metrics.mean(diffs), "lo": lo, "hi": hi,
+                                            "verdict": "meilleur" if hi < 0 else "moins bon" if lo > 0 else "indistinguable"}
+    if bets:
+        profit = [(x["odds"] - 1) if x["win"] else -1.0 for x in bets]
+        clvs = [x["clv"] for x in bets if x["clv"] is not None]
+        lo, hi = metrics.bootstrap_ci(profit)
+        res["bets"] = {"n": len(bets), "roi": metrics.mean(profit), "roi_lo": lo, "roi_hi": hi,
+                       "clv": metrics.mean(clvs) if clvs else None, "n_clv": len(clvs)}
+    return res

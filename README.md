@@ -27,7 +27,7 @@ docker compose run --rm worker-once   # 1re fois : import + backtests (quelques 
 docker compose up -d                  # API + front sur http://127.0.0.1:8000, mise à jour quotidienne (service worker)
 ```
 - Serveur public avec HTTPS automatique : `DOMAIN=mon-domaine.com docker compose --profile https up -d`
-- Variables : `LEAGUES` (défaut `E0 F1`), `TEST_SEASONS` (défaut `2324 2425 2526`), `REFRESH_HOURS` (défaut 24).
+- Variables : `LEAGUES` (défaut `E0 F1`), `TEST_SEASONS` (défaut `2324 2425 2526`), `FORECAST_HOURS` (défaut 6 : résultats + prévisions), `BACKTEST_EVERY` (défaut 4 passages, soit un backtest par jour).
 - Le port 8000 n'est publié que sur 127.0.0.1 ; l'API tourne en utilisateur non privilégié, système de fichiers en lecture seule.
 - Chaque mise à jour crée un nouveau backtest (les anciens restent consultables) ; l'API sert le plus récent.
 - Non testé sur cette machine (Docker absent) : à valider au premier `docker compose build`.
@@ -48,6 +48,18 @@ python -m probafoot capture --from-file reponse.json --leagues E0   # rejeu hors
 
 ## Modèle ancré sur le marché
 `anchor.py` : `p ∝ m^wm · d^wd · exp(b)` (m = cotes avant match sans marge, d = Dixon-Coles), calé par maximum de vraisemblance avec un a priori qui ramène vers « marché pur » (wm=1, wd=0, b=0). Le backtest le cale uniquement sur des prévisions passées dont le résultat est connu (saisons de calage, puis fenêtre croissante). Règle d'activation : il n'est utilisé que s'il bat `market_pre` (intervalle de confiance sous 0).
+
+## Matchs futurs : prévisions figées et suivi
+Aucune clé nécessaire : `fixtures.csv` de Football-Data donne les prochains matchs et leurs cotes.
+```powershell
+python -m probafoot ingest --leagues E0 F1     # résultats récents (retélécharge la saison en cours)
+python -m probafoot forecast --leagues E0 F1   # importe les matchs à venir et fige les prévisions
+python -m probafoot tracking                   # bilan des prévisions déjà jugées
+```
+- Chaque prévision (Dixon-Coles, Elo, marché avant match) est datée et jamais modifiée : si elle change, une ligne est ajoutée. Plus aucune prévision une heure avant le coup d'envoi (les heures du fichier sont locales, UK).
+- Règlement : la dernière prévision d'avant le match est comparée au résultat, au marché avant match et au marché de clôture ; une prévision datée après le coup d'envoi est ignorée.
+- Porte « argent réel » : 90 jours de suivi, 300 matchs jugés et un CLV moyen positif et stable. Un signal simulé exige EV de 3 % à 50 % contre Bet365 et aucune équipe sans historique récent.
+- Front : onglets « À venir » (prévisions) et « Suivi » (bilan). API : `/v1/forecasts/upcoming`, `/v1/tracking`.
 
 ## Ce qui est implémenté
 - `db.py` : SQLite, journal d'événements bitemporel (`occurred_at` ≤ `known_at`), cotes, prédictions immuables.
