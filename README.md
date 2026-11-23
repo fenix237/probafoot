@@ -61,6 +61,18 @@ python -m probafoot tracking                   # bilan des prévisions déjà ju
 - Porte « argent réel » : 90 jours de suivi, 300 matchs jugés et un CLV moyen positif et stable. Un signal simulé exige EV de 3 % à 50 % contre Bet365 et aucune équipe sans historique récent.
 - Front : onglets « À venir » (prévisions) et « Suivi » (bilan). API : `/v1/forecasts/upcoming`, `/v1/tracking`.
 
+## Mise à jour automatique sous Windows (sans Docker)
+`python -m probafoot refresh` fait un passage complet : résultats récents, matchs à venir, prévisions figées, puis backtest s'il date de plus de 24 h. Chaque étape est isolée (une source en panne ne bloque pas les autres) et le code de sortie vaut 1 en cas d'erreur.
+```powershell
+.\scripts\refresh.ps1                      # un passage, journal dans data\logs\refresh_AAAAMMJJ.log
+.\scripts\refresh.ps1 -Loop -EveryHours 6  # en boucle (laisser la fenêtre ouverte)
+.\scripts\install-task.ps1                 # programme le passage toutes les 6 h (Planificateur de tâches, sans droits admin)
+.\scripts\install-task.ps1 -Uninstall      # retire la tâche
+```
+- Un verrou empêche deux passages simultanés ; les journaux de plus de 30 jours sont supprimés.
+- La tâche ne s'exécute que session ouverte. Le PC doit être allumé aux heures de passage (`StartWhenAvailable` rattrape un passage manqué).
+- Délai de la source : Football-Data publie les résultats avec un à deux jours de retard, donc un match n'est « jugé » dans l'onglet Suivi qu'à ce moment-là.
+
 ## Ce qui est implémenté
 - `db.py` : SQLite, journal d'événements bitemporel (`occurred_at` ≤ `known_at`), cotes, prédictions immuables.
 - `ingest.py` : Football-Data.co.uk -> matchs, événements `MATCH_RESULT`, cotes (PS, B365, Avg, Max ; avant match et clôture).
