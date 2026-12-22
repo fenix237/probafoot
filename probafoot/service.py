@@ -395,3 +395,169 @@ def tracking(conn, league=None, now=None):
         res["bets"] = {"n": len(bets), "roi": metrics.mean(profit), "roi_lo": lo, "roi_hi": hi,
                        "clv": metrics.mean(clvs) if clvs else None, "n_clv": len(clvs)}
     return res
+
+
+# ---------------------------------------------------------------- tableau des matchs : jour, résultats, prédictions
+PRE_ORDER = ("PS", "AVG", "B365")     # prix avant match de référence (comme le backtest)
+_RETRO_CACHE = {}                     # (ligue, lundi) -> Dixon-Coles calé sur les résultats connus avant ce lundi
+
+
+def _upcoming_for(conn, m):
+    """Ligne `upcoming` correspondant à un match joué (mêmes équipes, à 3 jours près)."""
+    ko = datetime.fromisoformat(m["kickoff"])
+    lo, hi = (ko - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M"), (ko + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M")
+    return conn.execute("SELECT * FROM upcoming WHERE league=? AND home=? AND away=? AND kickoff BETWEEN ? AND ? ORDER BY kickoff LIMIT 1",
+                        (m["league"], m["home"], m["away"], lo, hi)).fetchone()
+
+
+def _backtest_probs(conn, m):
+    """Prévisions « à la date » du dernier backtest de la ligue qui contient ce match."""
+    out, run = {}, None
+    for r in conn.execute("SELECT p.run_id, p.model, p.p_h, p.p_d, p.p_a FROM predictions p JOIN runs r ON r.run_id = p.run_id "
+                          "WHERE p.match_id = ? ORDER BY r.created_at DESC", (m["id"],)):
+        run = run or r["run_id"]
+        if r["run_id"] == run:
+            out[r["model"]] = [r["p_h"], r["p_d"], r["p_a"]]
+    return out
+
+
+def _retro_model(conn, league, kickoff):
+    """Dixon-Coles calé sur les seuls résultats connus avant le lundi de la semaine du match (aucune fuite)."""
+    from . import forecast
+    day = datetime.fromisoformat(kickoff[:10])
+    monday = day - timedelta(days=day.weekday())
+    key = (league, monday.date().isoformat())
+    if key not in _RETRO_CACHE:
+        dc, _, n = forecast.fit_league(conn, league, monday)
+        _RETRO_CACHE[key] = dc if n >= 200 else None
+    return _RETRO_CACHE[key]
+
+
+def _pre_market(odds):
+    for b in PRE_ORDER:
+        if b in odds.get("pre", {}):
+            return market.devig_power(odds["pre"][b])
+    return None
+
+
+def _argmax(p):
+    return max(range(3), key=lambda i: p[i]) if p else None
+
+
+def _extras(conn, league, home, away):
+    """Buts attendus, scores probables et marchés dérivés du modèle actuel (None si équipe inconnue)."""
+    try:
+        pr = predict(conn, league, home, away)
+    except NotFound:
+        return None
+    mk = pr["markets"]
+    return {"xg": [pr["expected_goals"]["home"], pr["expected_goals"]["away"]], "top_scores": pr["top_scores"][:3],
+            "over25": mk["over_2.5"]["p"], "btts": mk["btts_yes"]["p"], "p": [mk["1"]["p"], mk["X"]["p"], mk["2"]["p"]]}
+
+
+def _played_item(conn, m, retro=True):
+    odds = _odds_for(conn, m["id"])
+    o = _outcome(m["hg"], m["ag"])
+    item = {"kind": "match", "id": m["id"], "league": m["league"], "kickoff": m["kickoff"], "home": m["home"], "away": m["away"],
+            "status": "played", "score": [m["hg"], m["ag"]], "result": "HDA"[o],
+            "model": None, "elo": None, "source": None, "as_of": None, "signal": None, "flags": [],
+            "market": _pre_market(odds), "odds": odds.get("pre", {}).get("B365")}
+    u = _upcoming_for(conn, m)
+    fc = _fc_latest(conn, u["id"], before=m["kickoff"]) if u else {}
+    if "dc" in fc:                                    # prévision réellement figée avant le match
+        dc = fc["dc"]
+        item.update(model=_probs(dc), elo=_probs(fc["elo"]) if "elo" in fc else None, source="frozen", as_of=dc["as_of"],
+                    flags=dc["flags"].split(",") if dc["flags"] else [])
+        if dc["sig_sel"] is not None:
+            item["signal"] = {"sel": dc["sig_sel"], "odds": dc["sig_odds"], "ev": dc["sig_ev"], "win": dc["sig_sel"] == o}
+    else:
+        bt = _backtest_probs(conn, m)
+        if "dc" in bt:                                # rejeu « à la date » du backtest
+            item.update(model=bt["dc"], elo=bt.get("elo"), source="backtest")
+        elif retro:                                   # recalcul a posteriori avec les seules données d'avant la semaine
+            dc = _retro_model(conn, m["league"], m["kickoff"])
+            if dc and m["home"] in dc.att and m["away"] in dc.att:
+                item.update(model=list(dc.predict(m["home"], m["away"])), source="retro")
+    item["pick"] = _argmax(item["model"])
+    item["hit"] = item["pick"] == o if item["model"] else None
+    item["market_hit"] = _argmax(item["market"]) == o if item["market"] else None
+    return item
+
+
+def _upcoming_item(conn, u, now_s, extras=True):
+    fc = _fc_latest(conn, u["id"])
+    odds = {}
+    for r in conn.execute("SELECT bookmaker, odd_h, odd_d, odd_a FROM upcoming_odds WHERE upcoming_id = ? ORDER BY captured_at", (u["id"],)):
+        odds[r["bookmaker"]] = [r["odd_h"], r["odd_d"], r["odd_a"]]
+    item = {"kind": "upcoming", "id": u["id"], "league": u["league"], "kickoff": u["kickoff"], "home": u["home"], "away": u["away"],
+            "status": "upcoming" if u["kickoff"] > now_s else "pending", "score": None, "result": None,
+            "model": None, "elo": None, "source": None, "as_of": None, "signal": None, "flags": [], "market": None,
+            "odds": odds.get("B365"), "pick": None, "hit": None, "market_hit": None, "extras": None}
+    if "dc" in fc:
+        dc = fc["dc"]
+        item.update(model=_probs(dc), elo=_probs(fc["elo"]) if "elo" in fc else None, source="frozen", as_of=dc["as_of"],
+                    market=[dc["mkt_h"], dc["mkt_d"], dc["mkt_a"]] if dc["mkt_h"] is not None else None,
+                    flags=dc["flags"].split(",") if dc["flags"] else [], pick=_argmax(_probs(dc)))
+        if dc["sig_sel"] is not None:
+            item["signal"] = {"sel": dc["sig_sel"], "odds": dc["sig_odds"], "ev": dc["sig_ev"]}
+    if extras:
+        item["extras"] = _extras(conn, u["league"], u["home"], u["away"])
+        if item["model"] is None and item["extras"]:   # aucune prévision figée : estimation du modèle actuel, signalée comme telle
+            item.update(model=item["extras"]["p"], source="live", pick=_argmax(item["extras"]["p"]))
+    return item
+
+
+def board(conn, date_from, date_to, league=None, now=None):
+    """Tous les matchs d'une période (dates UK, AAAA-MM-JJ) : joués avec résultat et pronostic, ou à venir avec prévision figée."""
+    from .forecast import iso, now_utc
+    now_s = iso(now or now_utc())[:16]
+    lo, hi = f"{date_from}T00:00", f"{date_to}T23:59"
+    lg, la = (" AND league = ?", [league]) if league else ("", [])
+    played = conn.execute("SELECT * FROM matches WHERE kickoff BETWEEN ? AND ?" + lg + " ORDER BY kickoff", [lo, hi] + la).fetchall()
+    items = [_played_item(conn, m) for m in played]
+    seen = {(i["league"], i["home"], i["away"]) for i in items}
+    for u in conn.execute("SELECT * FROM upcoming WHERE kickoff BETWEEN ? AND ?" + lg + " ORDER BY kickoff", [lo, hi] + la).fetchall():
+        if (u["league"], u["home"], u["away"]) in seen or _find_result(conn, u) is not None:
+            continue                                  # déjà joué : le résultat remplace la prévision
+        items.append(_upcoming_item(conn, u, now_s))
+    items.sort(key=lambda i: (i["kickoff"], i["league"], i["home"]))
+    judged = [i for i in items if i["hit"] is not None]
+    both = [i for i in judged if i["market_hit"] is not None]
+    summary = {"played": sum(i["status"] == "played" for i in items), "upcoming": sum(i["status"] == "upcoming" for i in items),
+               "pending": sum(i["status"] == "pending" for i in items), "judged": len(judged),
+               "model_hits": sum(i["hit"] for i in judged), "both": len(both),
+               "model_hits_both": sum(i["hit"] for i in both), "market_hits": sum(i["market_hit"] for i in both)}
+    prev = conn.execute("SELECT MAX(kickoff) FROM matches WHERE kickoff < ?" + lg, [lo] + la).fetchone()[0]
+    nxt = conn.execute("SELECT MIN(kickoff) FROM upcoming WHERE kickoff > ?" + lg, [hi] + la).fetchone()[0]
+    return {"from": date_from, "to": date_to, "league": league, "now": now_s, "items": items, "summary": summary,
+            "prev_day": prev[:10] if prev else None, "next_day": nxt[:10] if nxt else None}
+
+
+def fixture(conn, kind, fid, now=None):
+    """Fiche complète d'un match du tableau : `match` (joué) ou `upcoming` (à venir)."""
+    from .forecast import iso, now_utc
+    if kind == "match":
+        m = conn.execute("SELECT * FROM matches WHERE id = ?", (fid,)).fetchone()
+        if not m:
+            raise NotFound(f"Match {fid} introuvable")
+        item = _played_item(conn, m)
+        item["all_odds"] = _odds_for(conn, fid)
+        item["extras"] = None
+        return item
+    u = conn.execute("SELECT * FROM upcoming WHERE id = ?", (fid,)).fetchone()
+    if not u:
+        raise NotFound(f"Match à venir {fid} introuvable")
+    m = _find_result(conn, u)
+    if m is not None:
+        return fixture(conn, "match", m["id"])
+    item = _upcoming_item(conn, u, iso(now or now_utc())[:16])
+    item["history"] = [{"as_of": r["as_of"], "p": _probs(r)} for r in
+                       conn.execute("SELECT * FROM forecasts WHERE upcoming_id = ? AND model = 'dc' ORDER BY as_of", (fid,))]
+    item["all_odds"] = {"pre": {r["bookmaker"]: [r["odd_h"], r["odd_d"], r["odd_a"]] for r in conn.execute(
+        "SELECT bookmaker, odd_h, odd_d, odd_a FROM upcoming_odds WHERE upcoming_id = ? ORDER BY captured_at", (fid,))}}
+    item["markets"] = None
+    if item["extras"]:
+        pr = predict(conn, u["league"], u["home"], u["away"])
+        item["markets"] = {k: v["p"] for k, v in pr["markets"].items()}
+        item["extras"]["top_scores"] = pr["top_scores"]
+    return item
