@@ -58,6 +58,28 @@ CREATE TABLE IF NOT EXISTS capture_log (
   remaining INTEGER, used INTEGER, message TEXT
 );
 
+-- Matchs à venir (fixtures.csv de Football-Data, sans clé) et prédictions figées avant le coup d'envoi.
+CREATE TABLE IF NOT EXISTS upcoming (
+  id INTEGER PRIMARY KEY, league TEXT NOT NULL, kickoff TEXT NOT NULL,      -- heure locale du fichier source
+  home TEXT NOT NULL, away TEXT NOT NULL, first_seen TEXT NOT NULL,
+  UNIQUE (league, kickoff, home, away)
+);
+CREATE TABLE IF NOT EXISTS upcoming_odds (       -- ajout seul ; une ligne seulement quand la cote change
+  upcoming_id INTEGER NOT NULL REFERENCES upcoming(id), bookmaker TEXT NOT NULL, captured_at TEXT NOT NULL,
+  odd_h REAL NOT NULL, odd_d REAL NOT NULL, odd_a REAL NOT NULL,
+  PRIMARY KEY (upcoming_id, bookmaker, captured_at)
+);
+CREATE TABLE IF NOT EXISTS forecasts (           -- jamais modifiée : une nouvelle ligne si la prévision change
+  id INTEGER PRIMARY KEY AUTOINCREMENT, upcoming_id INTEGER NOT NULL REFERENCES upcoming(id),
+  as_of TEXT NOT NULL, model TEXT NOT NULL,      -- 'dc', 'elo', 'market_pre'
+  p_h REAL NOT NULL, p_d REAL NOT NULL, p_a REAL NOT NULL,
+  mkt_h REAL, mkt_d REAL, mkt_a REAL,            -- prix du marché (sans marge) au moment de la prévision
+  sig_sel INTEGER, sig_odds REAL, sig_ev REAL,   -- signal de valeur simulé (modèle dc seulement)
+  flags TEXT,
+  UNIQUE (upcoming_id, model, as_of)
+);
+CREATE INDEX IF NOT EXISTS ix_forecasts_up ON forecasts (upcoming_id, model, as_of);
+
 CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY, league TEXT NOT NULL, seasons TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),

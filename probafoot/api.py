@@ -1,6 +1,7 @@
 """API FastAPI (lecture seule). Lancer : uvicorn probafoot.api:app --port 8000"""
 import os
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
@@ -88,6 +89,38 @@ def odds_upcoming(league: str | None = None, limit: int = Query(30, ge=1, le=100
 @app.get("/v1/capture/status")
 def capture_status():
     return _call(service.capture_status)
+
+
+@app.get("/v1/forecasts/upcoming")
+def forecasts_upcoming(league: str | None = None, limit: int = Query(60, ge=1, le=200)):
+    return _call(service.forecasts_upcoming, league, limit)
+
+
+@app.get("/v1/tracking")
+def tracking(league: str | None = None):
+    return _call(service.tracking, league)
+
+
+DATE = r"^\d{4}-\d{2}-\d{2}$"
+
+
+@app.get("/v1/board")
+def board(date_from: str = Query(..., alias="from", pattern=DATE), date_to: str = Query(..., alias="to", pattern=DATE),
+          league: str | None = None):
+    try:
+        span = (date.fromisoformat(date_to) - date.fromisoformat(date_from)).days
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Date invalide")
+    if not 0 <= span <= 62:
+        raise HTTPException(status_code=422, detail="Période de 0 à 62 jours, « to » après « from »")
+    return _call(service.board, date_from, date_to, league)
+
+
+@app.get("/v1/fixtures/{kind}/{fid}")
+def fixture(kind: str, fid: int):
+    if kind not in ("match", "upcoming"):
+        raise HTTPException(status_code=404, detail="Type inconnu")
+    return _call(service.fixture, kind, fid)
 
 
 # Front sans build, servi à la racine (monté en dernier pour ne pas masquer /v1).
